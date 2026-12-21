@@ -29,13 +29,13 @@ The preference skips control and end tokens. It also skips greedy target decodin
 
 ### Qwen4 MTP
 
-This fork can score a prefix of the vocabulary for a standalone Qwen4 MTP draft. The target still checks the proposed tokens against its full vocabulary.
+For a Qwen4 GGUF with an embedded MTP head, use the main model for both drafting and verification. The head scores the full vocabulary. For one chat on Metal, use a single server slot to enable [graph reuse](mac-inference.md#graph-reuse).
 
 ```sh
-llama-server -m target.gguf -md draft.gguf --spec-type draft-mtp --spec-draft-n-max 5 --spec-draft-p-min 0.4
+llama-server -m model.gguf --parallel 1 --spec-type draft-mtp --spec-draft-adaptive --spec-draft-n-max 5 --spec-draft-p-min 0.4
 ```
 
-Set the optional `uint32` field `qwen4exp.mtp_vocab_limit` in the draft GGUF to the number of token IDs to score, starting at ID 0. Keep the full output matrix and the same tokenizer as the target. The draft scores the full vocabulary if the limit is absent, zero or at least as large as the vocabulary. Embedded drafts also score the full vocabulary. The optimization stays off with adapters, weight rotations, output scales or tensor splitting.
+Only standalone Qwen4 drafts support the optional `uint32` field `qwen4exp.mtp_vocab_limit`. It sets how many token IDs the draft scores, starting at ID 0. Keep the full output matrix and the same tokenizer as the target. The draft scores the full vocabulary if the limit is absent, zero or at least as large as the vocabulary. The optimization stays off with adapters, weight rotations, output scales or tensor splitting.
 
 The draft can't propose token IDs at or above the limit. Measure acceptance and generation speed on your own prompts, especially for languages with many high token IDs. A different draft can change the reply even with a fixed seed.
 

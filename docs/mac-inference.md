@@ -2,32 +2,26 @@
 
 This fork speeds up speculative decoding for Qwen on Metal.
 
-`qwen-auto` is a launch profile we added to `chat.zsh`. It tells the script which model to load and which options to pass to `llama-cli`.
+The Qwen4 GGUF we tested includes a multi-token prediction (MTP) head. With that head, the same model file supplies both the draft and the target. If your GGUF is split, keep the shards together and load the first one.
 
-```zsh
-zsh build-toby/chat.zsh qwen-auto
-```
+For standard MTP, pass `--spec-type draft-mtp`. The fork adds `--spec-draft-adaptive` to adjust how far ahead the MTP head predicts. With `--spec-draft-n-max 5`, the limit starts at two guesses per round. When Qwen regularly accepts both, the limit rises to five.
 
-This command loads Qwen4 35B A3B Unbound Q4_K_M with its separate multi-token prediction (MTP) draft. The `auto` part refers to how far ahead the draft predicts. The script passes `--spec-draft-adaptive` to start each prompt with a limit of two tokens per round. When Qwen regularly accepts both, the limit rises to five.
+Longer drafts require larger verification batches. We cache a graph for each common batch size so llama.cpp can switch between them without rebuilding the graph each time.
 
-Longer drafts require larger verification batches. We cache a separate graph for each common batch size so llama.cpp can switch between them without rebuilding the graph each time.
-
-[Drafting](#drafting) | [Verification](#verification) | [Graph reuse](#graph-reuse) | [Metal kernels](#metal-kernels) | [Measurements](#measurements) | [Rebase](#before-rebasing) | [Verify](#verify)
+[Unsloth Studio](#unsloth-studio) | [Drafting](#drafting) | [Verification](#verification) | [Graph reuse](#graph-reuse) | [Metal kernels](#metal-kernels) | [Measurements](#measurements) | [Rebase](#before-rebasing) | [Verify](#verify)
 
 ## Drafting
 
-### Draft length
-
-The `qwen-fast` profile loads the same model and draft but leaves the limit at five. If Qwen rejects an early guess, it discards every later guess because each one depends on the rejected token.
+If Qwen rejects an early guess, it discards every later guess because each one depends on the rejected token. Shorter drafts waste less work when rejections are frequent.
 
 On the [train prompt](#model-checks), `--spec-draft-adaptive` cut the number of guesses almost in half. Qwen accepted about the same number either way.
 
-| Profile | Tokens proposed | Tokens accepted |
+| Draft limit | Tokens proposed | Tokens accepted |
 | --- | ---: | ---: |
-| `qwen-fast` | 694 | 166 |
-| `qwen-auto` | 344 | 168 |
+| Fixed at five | 694 | 166 |
+| Adaptive, two or five | 344 | 168 |
 
-Both runs used temperature 0.8 with reasoning off. The replies differed at the same seed.
+Both runs used the same experimental standalone draft at temperature 0.8 with reasoning off. The replies differed at the same seed. These counts measure the effect of draft length on that setup.
 
 [`common_speculative_mtp_depth`](../common/speculative.h) tracks how often the target accepts the first two guesses. That gives us the same measure of success whether the draft proposed two tokens or five.
 
@@ -42,21 +36,9 @@ Two consecutive hits at the start of a prompt raise the rate to 0.561. That clea
 
 Regardless of the limit, `--spec-draft-p-min 0.4` stops the draft early if the best candidate falls below 40% probability.
 
-### Draft vocabulary
-
-We reduced the number of rows the draft multiplies on each prediction from 248,320 to 98,304. The target still scores the full vocabulary with its original weights. It runs all eight selected experts per token.
-
-1. `make-qwen-draft.py` copies `token_embd.weight` and `blk.40.*` from the two GGUF shards. It converts the draft's `output.weight` from Q8_0 to Q4_0 and sets `qwen4exp.mtp_vocab_limit = 98304`.
-2. [`load_arch_tensors`](../src/models/qwen4exp.cpp) reads the limit only for a standalone MTP draft. In `graph_mtp`, the matrix multiplication uses a view of the first 98,304 rows.
-3. `graph_mtp` fills the remaining 150,016 scores with negative infinity. The sampler sees the original token IDs, but the draft can only propose IDs from 0 through 98,303.
-
-Every target token outside that range forces a miss. The more often those tokens occur, the less time speculation can save.
-
-If the limit is missing or invalid, the draft scores the full vocabulary. It also uses the full matrix when tensor splitting, adapters, rotations or scales require the original tensor.
-
 ## Verification
 
-`qwen-auto` uses llama.cpp's standard MTP verifier. A guess counts as a match only if the target samples the same token.
+Both settings use llama.cpp's standard MTP verifier. Qwen still scores all 248,320 tokens with the original target weights and runs all eight selected experts per token. A guess counts as a match only if the target samples the same token.
 
 For `n` guesses, the target evaluates `n + 1` rows. The first input is the last token the target sampled. Each row predicts the token after its input. If all guesses match, the final row supplies one extra token.
 
@@ -79,7 +61,7 @@ The schedulers share temporary buffers, so llama.cpp waits for the GPU to finish
 
 These slots apply to a single Qwen4 sequence on Metal with MTP or recurrent rollback enabled. The scheduler bypasses them for parallel scheduling, evaluation callbacks and the expert cache.
 
-We also tried sharing expert weights across guesses. That experiment made little difference to generation speed, so `qwen-auto` leaves it off.
+We also tried sharing expert weights across guesses. That experiment made little difference to generation speed.
 
 ## Cache updates
 
@@ -103,7 +85,7 @@ Each layer still has to write its own pooled keys before it returns. Once the co
 
 ### Token selection
 
-After padding, the sampler still sees 248,320 scores. To find the top ten, [the Metal kernel](../ggml/src/ggml-metal/kernels/argsort.metal) splits the row into 122 tiles of up to 2,048 scores each. It selects ten IDs per tile, then finds the best ten among those 1,220 candidates.
+The MTP sampler searches a row of 248,320 scores. To find the top ten, [the Metal kernel](../ggml/src/ggml-metal/kernels/argsort.metal) splits the row into 122 tiles of up to 2,048 scores each. It selects ten IDs per tile, then finds the best ten among those 1,220 candidates.
 
 This gives the same result as a global search. Every discarded ID already has ten IDs ahead of it in its own tile. Both passes break ties in favor of the lower ID.
 
@@ -135,7 +117,7 @@ When two tensors have the same shape, [the copy kernel](../ggml/src/ggml-metal/k
 
 ## Measurements
 
-On four writing prompts, the updated fork averaged 10.23 more tokens per second than the earlier fork. Both builds already used the same Qwen4 35B A3B Unbound Q4_K_M weights, MTP draft and adaptive settings. The difference measures the graph, cache and Metal changes together.
+In an earlier test with a standalone draft, the updated fork averaged 10.23 more tokens per second than the earlier fork. Both builds used the same four writing prompts, Q4_K_M target weights, draft and adaptive settings. The difference measures the graph, cache and Metal changes together.
 
 | Writing test | Earlier fork (tokens/s) | Updated fork (tokens/s) |
 | --- | ---: | ---: |
@@ -147,22 +129,22 @@ With the default settings, each run generated 384 tokens including reasoning. We
 
 Peak memory use rose by 146 to 183 MiB. The tests show that the builds agreed on those prompts and seeds. They don't measure writing quality.
 
+### Embedded MTP
+
+We also compared the embedded MTP head with a smaller standalone draft on the train prompt. We kept the adaptive settings, target weights and seed the same. Each run generated 384 tokens at temperature zero with reasoning off. We reversed the order on the second pass.
+
+| Draft | Run 1 (tokens/s) | Run 2 (tokens/s) | Mean (tokens/s) |
+| --- | ---: | ---: | ---: |
+| Embedded | 64.6 | 68.5 | 66.55 |
+| Standalone | 73.9 | 74.9 | 74.40 |
+
+The standalone draft used Q4_0 output weights and scored only the first 98,304 tokens. It averaged 7.85 more tokens/s on this prompt. The two drafts produced different text, so they didn't process identical continuations. The commands below use the embedded head, which comes with the model and scores the full vocabulary.
+
 ## Before rebasing
 
-Run these commands in zsh from the repository root. Start on your fork branch. To create one from the current checkout, use `git switch -c codex/mac-inference`.
+Run these commands in zsh from the repository root on your fork branch.
 
-Git ignores `/build*`, so a fresh clone won't include scripts stored only in `build-toby/`. Copy the launcher and draft builder into `scripts/mac-inference/` once. Use `git add -p` to select the source changes and tests to commit.
-
-```zsh
-mkdir -p scripts/mac-inference
-cp -n build-toby/{chat.zsh,make-qwen-draft.py} scripts/mac-inference/
-git add -- scripts/mac-inference/{chat.zsh,make-qwen-draft.py} docs/mac-inference.md
-git add -p
-git diff --cached --check
-git diff --cached
-```
-
-Review the staged diff before you run `git commit`. Push the branch to your fork if you want to recover it from another clone.
+Keep the previous build so you can compare both versions after the rebase. Use the same GGUF files for both runs.
 
 ## Rebase
 
@@ -204,10 +186,10 @@ git diff --check upstream/master...HEAD
 
 ## Rebuild
 
-Build in a new directory so you can still run the previous version. Set `previous` to your last working build. You’ll need CMake, Ninja and Apple’s compiler with Metal support.
+Build in a new directory so you can still run the previous version. Replace `build` in the first line with your previous build directory. You’ll need CMake, Ninja and Apple’s compiler with Metal support.
 
 ```zsh
-previous=build-toby
+previous=build
 candidate="build-mac-$(git rev-parse --short HEAD)"
 cmake -S . -B "$candidate" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON \
@@ -217,19 +199,6 @@ cmake -S . -B "$candidate" -G Ninja \
 cmake --build "$candidate" --target llama-cli llama-server \
   test-llama-archs test-arg-parser test-speculative-rejection-sampling \
   test-metal-graph-optimize test-backend-ops
-cp scripts/mac-inference/{chat.zsh,make-qwen-draft.py} "$candidate/"
-```
-
-The launcher looks for `bin/llama-cli` and `qwen4-unbound-mtp.gguf` relative to its own directory. If the model revision hasn't changed, copy the previous draft.
-
-```zsh
-cp -n "$previous/qwen4-unbound-mtp.gguf" "$candidate/"
-```
-
-To generate a new draft, skip the copy above. Check that both scripts point to the same cached model revision. The builder writes the draft beside the script and won't overwrite an existing file. It needs both Q4_K_M model files and a Python environment with NumPy and the [gguf dependencies](../gguf-py/pyproject.toml).
-
-```zsh
-PYTHONPATH=gguf-py python3 "$candidate/make-qwen-draft.py"
 ```
 
 ## Verify
@@ -261,12 +230,19 @@ Each command compares Metal results against the CPU. Check the number of cases t
 
 ### Model checks
 
-Run the new build twice, first without speculation (`qwen`) and then with `qwen-auto`. At temperature zero, Qwen picks the highest-scoring token. `LLAMA_TRACE=1` shows how many guesses matched in each round.
+Set `model` to your local GGUF or its first shard. Both tests compare ordinary generation against adaptive MTP. At temperature zero, Qwen picks the highest-scoring token. `LLAMA_TRACE=1` shows how many guesses matched in each round.
 
 ```zsh
+model="/path/to/model-00001-of-00002.gguf"
+base_args=(--offline -m "$model" -c 4096 -t 5 -fa on -ngl 99)
+mtp_args=(--spec-type draft-mtp --spec-draft-adaptive --spec-draft-n-max 5 --spec-draft-p-min 0.4 --spec-draft-relax 0)
 story='Write the first 500 words of a mystery set aboard a silent train. Use first-person present tense. Start in the middle of an argument.'
-for profile in qwen qwen-auto; do
-  LLAMA_TRACE=1 zsh "$candidate/chat.zsh" "$profile" -st --simple-io \
+for mode in plain adaptive; do
+  flags=()
+  if [[ $mode == adaptive ]]; then
+    flags=("${mtp_args[@]}")
+  fi
+  LLAMA_TRACE=1 "$bin/llama-cli" "${base_args[@]}" "${flags[@]}" -st --simple-io \
     --temp 0 --reasoning off -n 384 --seed 271 --perf -v -p "$story"
 done
 ```
@@ -280,46 +256,61 @@ long_story='Copy the final 24 lines exactly, including the line numbers. Start w
 for i in {1..180}; do
   long_story+=$'\n'"Line $i: red green blue."
 done
-for profile in qwen qwen-auto; do
-  LLAMA_TRACE=1 zsh "$candidate/chat.zsh" "$profile" -st --simple-io \
+for mode in plain adaptive; do
+  flags=()
+  if [[ $mode == adaptive ]]; then
+    flags=("${mtp_args[@]}")
+  fi
+  LLAMA_TRACE=1 "$bin/llama-cli" "${base_args[@]}" "${flags[@]}" -st --simple-io \
     --temp 0 --reasoning off -n 192 --seed 271 --perf -v -p "$long_story"
 done
 ```
 
-Look for a round where Qwen accepted all five guesses. Both profiles produced identical text on each of these tests. Use the train prompt to measure writing speed. Copying predictable text gives the draft an unusually high acceptance rate.
+Look for a round where Qwen accepted all five guesses. Use the train prompt to measure writing speed. Copying predictable text gives the draft an unusually high acceptance rate.
 
 If the replies differ, find the first token where they disagree. A change in batch size can tip a close decision through rounding. If the first difference repeatedly follows a rejection, check which hidden state the draft kept and how far the server rolled back.
 
-To check whether graph reuse contributes, repeat the run with `LLAMA_GRAPH_REUSE_DISABLE=1` before `zsh`. This disables graph reuse throughout llama.cpp.
+To check whether graph reuse contributes, repeat the run with `LLAMA_GRAPH_REUSE_DISABLE=1` before `"$bin/llama-cli"`. This disables graph reuse throughout llama.cpp.
 
 ### Speed check
 
-Compare the previous build with the new one. Use the same model and draft for both. The loop runs `qwen-auto` without tracing and reverses the order on the second pass.
+Compare the previous build with the new one. The loop uses the model and flags from the previous tests. It reverses the run order on the second pass.
 
 ```zsh
 for dir in "$previous" "$candidate" "$candidate" "$previous"; do
   echo "$dir"
-  zsh "$dir/chat.zsh" qwen-auto -st --simple-io -n 384 --seed 271 --perf -v -p "$story"
+  "$dir/bin/llama-cli" "${base_args[@]}" "${mtp_args[@]}" -st --simple-io -n 384 --seed 271 --perf -v -p "$story"
 done
 ```
 
-Check for `Qwen4 MTP draft vocabulary limit = 98304` at startup. Compare the replies and the `Generation:` rates. If the new build is consistently slower, two counters can help narrow down the cause.
+Look for `creating MTP draft context against the target model` at startup. Compare the replies and the `Generation:` rates. If the new build is consistently slower, two counters can help narrow down the cause.
 
-- If `draft acceptance` falls, check the draft file and sampler settings.
+- If `draft acceptance` falls, check the model revision and sampler settings.
 - If acceptance stays steady but `graphs reused` falls, check the scheduler. The counter includes graphs outside verification, so a drop alone doesn't identify the cause.
 
-## Switch builds
+## Unsloth Studio
 
-If the checks pass, run `zsh "$candidate/chat.zsh" qwen-auto` for chat. For fiction, `qwen-story` sets the temperature to 0.8 and turns reasoning off.
+Studio runs `llama-server` directly. In **Settings**, choose **Custom llama.cpp folder** and select the directory that contains the fork's `llama-server`. This setting affects other GGUF models too.
 
-In Unsloth Studio, select the new `bin` directory under **Custom llama.cpp folder**. This affects other GGUF models too. Run the command below, paste its output into **Extra Arguments** for this Qwen model, then reload the model.
+To print the directory from the repository root, run the command below. It uses the build from [Rebuild](#rebuild) or defaults to `build` in a fresh shell.
 
 ```zsh
-echo "--spec-type draft-mtp --spec-draft-model $PWD/$candidate/qwen4-unbound-mtp.gguf --spec-draft-n-max 5 --spec-draft-p-min 0.4 --spec-draft-adaptive --spec-draft-relax 0"
+printf '%s\n' "$PWD/${candidate:-build}/bin"
 ```
 
-Llama.app uses its own executable. Rebuilding the fork won’t change the app.
+1. Select a Qwen4 GGUF with an embedded MTP head. Set **Parallel Slots** to **1** so the fork can reuse verification graphs. Use a 4,096-token context to match the terminal tests.
+2. In **Extra Arguments**, replace any previous speculative decoding flags with one line from the table. Remove any separate draft path. Studio passes the flags directly to the server.
+3. Reload the model. Look for `creating MTP draft context against the target model` in the server log. If the server rejects `--spec-draft-adaptive`, check that Studio loaded the fork's binary.
 
-If the new build fails, run `zsh "$previous/chat.zsh" qwen-auto` and point Studio back to the previous `bin` directory.
+| Mode | Extra Arguments |
+| --- | --- |
+| Adaptive MTP | `--spec-type draft-mtp --spec-draft-adaptive --spec-draft-n-max 5 --spec-draft-p-min 0.4 --spec-draft-relax 0` |
+| Standard MTP | `--spec-type draft-mtp` |
+
+To restore Studio's default runtime, remove the custom arguments, select **Use bundled** and reload the model. Llama.app uses its own executable.
+
+## Rollback
+
+If the new build fails, point Studio back to the previous `bin` directory and reload the model. For terminal chat, run `"$previous/bin/llama-cli" "${base_args[@]}" "${mtp_args[@]}"` in the shell you used for the model checks.
 
 To inspect the old source after a completed rebase, start with a clean working tree and run `git switch --detach "$backup"`. Use `git switch -` to return.
