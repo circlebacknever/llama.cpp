@@ -18,6 +18,10 @@
 #define N_SHORT_ROW_NCOLS 8
 #define N_ARGMAX_CHUNK 4096
 
+#define N_TOP_K_THREADS 256
+#define N_TOP_K_ITEMS 8
+#define N_TOP_K_TILE (N_TOP_K_THREADS * N_TOP_K_ITEMS)
+
 #define N_SG_CONV_2D 4
 
 // kernel parameters for mat-vec threadgroups

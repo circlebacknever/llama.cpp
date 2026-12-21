@@ -4719,6 +4719,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             }
         }
     }
+    for (int cols : {32767, 32768, 32769, 248320, 262144, 262145}) {
+        for (int k : {1, 10, 16}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 1, 1, 1}, k));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 1, 1, 1}, k, true));
+        }
+    }
     for (int k : {4, 8, 16, 32}) {
         for (int nrows : {1, 8, 16}) {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {202048, nrows, 1, 1}, k));
@@ -5017,6 +5023,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 #endif
 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    for (int64_t cols : {4, 5, 6, 9}) {
+        test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {8192, cols, 1, 1}, false));
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
@@ -5231,6 +5240,7 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 16));
         }
     }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 1, 1, 1}, 10));
     // backend sampler: one row of the vocab (llama-sampler.cpp top_k)
     for (auto k : {20, 40}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {151936, 1, 1, 1}, k));

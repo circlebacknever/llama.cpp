@@ -42,6 +42,22 @@ struct common_speculative_output_limits {
     int32_t per_seq;
 };
 
+// Track the first two proposals because both short and long drafts can supply them.
+struct common_speculative_mtp_depth {
+    float pair_rate = 0.5f;
+
+    void observe(uint16_t accepted) {
+        pair_rate += (float(accepted >= 2) - pair_rate) / 16.0f;
+    }
+
+    int32_t limit(const common_params_speculative_draft & draft) const {
+        if (!draft.adaptive || pair_rate >= 0.55f) {
+            return draft.n_max;
+        }
+        return std::min(draft.n_max, std::max(2, draft.n_min));
+    }
+};
+
 // return the output limits needed for speculative decoding
 common_speculative_output_limits common_speculative_get_output_limits(
         int32_t n_batch, int32_t n_parallel, int32_t n_draft);

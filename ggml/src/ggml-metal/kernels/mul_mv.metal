@@ -1643,7 +1643,9 @@ void kernel_mul_mv_q4_K_f32_impl(
     constexpr uint16_t kmask2 = 0x0f0f;
     constexpr uint16_t kmask3 = 0xc0c0;
 
-    const short ix = tiisg/8;  // 0...3
+    // Two Q4_K blocks need 16 lanes. The other half of the SIMD group processes the next rows.
+    const ushort lane = FC_mul_mv_split ? tiisg % 16 : tiisg;
+    const short ix = lane/8;
     const short it = tiisg%8;  // 0...7
     const short iq = it/4;     // 0 or 1
     const short ir = it%4;     // 0...3
@@ -1654,7 +1656,8 @@ void kernel_mul_mv_q4_K_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    const int group = r0 * NSG + sgitg;
+    const int first_row = (FC_mul_mv_split ? 2*group + tiisg/16 : group) * nr0;
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
@@ -1728,8 +1731,15 @@ void kernel_mul_mv_q4_K_f32_impl(
     device float * dst_f32 = (device float *) dst + (int64_t)im*args.ne0*args.ne1 + (int64_t)r1*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = sumf[row];
+        if (FC_mul_mv_split) {
+            FOR_UNROLL (ushort m = 1; m < 16; m <<= 1) {
+                sum_all += simd_shuffle_xor(sum_all, m);
+            }
+        } else {
+            sum_all = simd_sum(sum_all);
+        }
+        if (lane == 0) {
             dst_f32[first_row + row] = sum_all;
         }
     }

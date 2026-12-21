@@ -567,8 +567,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk = 256;
-
+            // Submit a small first chunk so the GPU can start while the CPU encodes the larger chunks.
+            int n_nodes_chunk = 32;
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
@@ -603,6 +603,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
+                n_nodes_chunk = MIN(2*n_nodes_chunk, 256);
             }
 
             return GGML_STATUS_SUCCESS;

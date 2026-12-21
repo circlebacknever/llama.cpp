@@ -1862,8 +1862,8 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
 
     const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(n_fuse > 1 ? ctx->node(idx + n_fuse - 1) : op);
 
-    // Use batched kernel for prefill (ne1 > 1) to reduce threadgroup dispatch overhead
-    const bool use_batched = (ne1 > 1);
+    // Short batches fill more lanes when neighboring threads process neighboring channels.
+    const bool use_batched = ne1 > 8;
 
     if (use_batched) {
         // Determine the smallest power of 2 that's >= ne1, but <= 256
@@ -1872,9 +1872,7 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
         else if (ne1 > 64 ) BATCH_SIZE = 128;
         else if (ne1 > 32 ) BATCH_SIZE = 64;
         else if (ne1 > 16 ) BATCH_SIZE = 32;
-        else if (ne1 > 8  ) BATCH_SIZE = 16;
-        else if (ne1 > 4  ) BATCH_SIZE = 8;
-        else                BATCH_SIZE = 2;
+        else                BATCH_SIZE = 16;
 
         auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_batched(lib, op, BATCH_SIZE, (int32_t) ne10, use_silu);
 
@@ -1897,7 +1895,8 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
         ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne1, ne02, 1, 1, 1);
+        const int channels = 128;
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + channels - 1)/channels, ne1, ne02, channels, 1, 1);
     }
 
     if (n_fuse > 1 && ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
@@ -6436,6 +6435,38 @@ bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op) {
     return ncols > ggml_metal_op_top_k_bitonic_ncols_thold();
 }
 
+// The second pass must fit all tile winners in one group.
+static int ggml_metal_top_k_tiles(const ggml_tensor * op) {
+    const auto * src = op->src[0];
+    if (ggml_nrows(src) != 1 || !ggml_is_contiguous_rows(src) || src->ne[0] < 32768 || op->ne[0] > 16) {
+        return 0;
+    }
+    const int64_t tiles = (src->ne[0] + N_TOP_K_TILE - 1)/N_TOP_K_TILE;
+    return tiles*op->ne[0] <= N_TOP_K_TILE ? (int) tiles : 0;
+}
+
+static void ggml_metal_op_top_k_vocab(ggml_metal_op_t ctx, int idx, int tiles) {
+    const ggml_tensor * op = ctx->node(idx);
+    const char * name = "kernel_top_k_vocab_f32_i32";
+    auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
+    if (!pipeline.pipeline) {
+        pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    }
+
+    ggml_metal_kargs_top_k args = {};
+    args.ne00 = op->src[0]->ne[0];
+    args.top_k = op->ne[0];
+
+    auto enc = ctx->enc;
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 2);
+    ggml_metal_encoder_dispatch_threadgroups(enc, tiles, 1, 1, N_TOP_K_THREADS, 1, 1);
+    ggml_metal_op_concurrency_reset(ctx);
+    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, N_TOP_K_THREADS, 1, 1);
+}
+
 size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
     GGML_ASSERT(op->op == GGML_OP_TOP_K);
 
@@ -6445,7 +6476,8 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
     size_t total;
     if (ggml_metal_op_top_k_use_radix(op)) {
         const size_t bitonic = 2*sizeof(int32_t)*ggml_metal_op_top_k_bitonic_ncols_thold()*nrows;
-        total = tensor_bytes > bitonic ? tensor_bytes : bitonic;
+        // The first pass writes each tile's winners after the final output.
+        total = std::max(bitonic, tensor_bytes*(1 + ggml_metal_top_k_tiles(op)));
     } else {
         total = 2*sizeof(int32_t)*ggml_nelements(op->src[0]);
     }
@@ -6456,7 +6488,10 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
 int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    if (ggml_metal_op_top_k_use_radix(op)) {
+    const int tiles = ggml_metal_top_k_tiles(op);
+    if (tiles > 0) {
+        ggml_metal_op_top_k_vocab(ctx, idx, tiles);
+    } else if (ggml_metal_op_top_k_use_radix(op)) {
         ggml_metal_op_top_k_radix(ctx, idx);
     } else {
         ggml_metal_op_top_k_bitonic(ctx, idx);

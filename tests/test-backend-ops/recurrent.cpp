@@ -536,6 +536,11 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    for (int64_t n : {2, 3, 6, 8, 9}) {
+        test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {n + 3, 8192, 1, 1}, {4, 8192, 1, 1}));
+        test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {n + 2, 129, 2, 1}, {3, 129, 1, 1}));
+    }
+
     // BF16 input and result: short and long token kernels
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}));
@@ -714,6 +719,9 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
 void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // Examples from granite-4.0-h-1b/ggml-model-Q8_0.gguf
+    for (int64_t n : {1, 2, 3, 6}) {
+        test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {n + 3, 8192, 1, 1}, {4, 8192, 1, 1}));
+    }
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1})); // prefill
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {937, 8192, 1, 1}, {4, 8192, 1, 1})); // prefill
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1}));  // generate

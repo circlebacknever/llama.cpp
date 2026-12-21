@@ -1012,6 +1012,8 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    verify_graphs = {};
+    verify_width = 0;
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -2119,11 +2121,54 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::select_verify_graph(const llama_ubatch & ubatch) {
+    // The target verifies the last sampled token plus the guesses. The draft uses slot one for
+    // generation and the other slots to update its cache without logits.
+    const bool catch_up = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && n_outputs == 0;
+    if (!gf_res_prev_active || !cparams.embeddings_nextn || cparams.n_seq_max != 1 ||
+            ubatch.n_seqs != 1 || (!catch_up && (n_outputs == 0 || n_outputs != ubatch.n_tokens)) ||
+            graph_reuse_disable || sched_params_cur.parallel || moe_cache || cparams.cb_eval ||
+            backend_ptrs.empty() || std::strncmp(ggml_backend_name(backend_ptrs.front()), "MTL", 3) != 0) {
+        if (verify_width != 0) {
+            verify_graphs = {};
+            verify_width = 0;
+        }
+        return;
+    }
+
+    // Larger batches share the last slot. The usual reuse checks still validate each graph.
+    const uint32_t width = std::min<uint32_t>(catch_up ? ubatch.n_tokens + 1 : n_outputs, verify_graphs.size());
+    if (verify_width != 0 && verify_width != width) {
+        // The plans share scratch buffers. Finish any pending work before switching.
+        ggml_backend_sched_synchronize(sched.get());
+        auto & next = verify_graphs[width - 1];
+        if (!next.plan) {
+            const auto & p = sched_params_cur;
+            next.plan.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(),
+                    backend_ptrs.size(), p.max_nodes, false, p.op_offload));
+            ggml_backend_sched_set_copy_callback(next.plan.get(), sched_copy_experts, this);
+            ggml_backend_sched_set_realloc_callback(next.plan.get(), sched_graph_realloc, this);
+            next.res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+        auto & prev = verify_graphs[verify_width - 1];
+        prev.plan = std::move(sched);
+        prev.res = std::move(gf_res_prev[1]);
+        sched = std::move(next.plan);
+        gf_res_prev[1] = std::move(next.res);
+        gf_res_prev_active = ggml_backend_sched_can_reuse(sched.get()) ? gf_res_prev[1].get() : nullptr;
+    }
+    verify_width = width;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    if (model.arch == LLM_ARCH_QWEN4EXP && (cparams.n_rs_seq > 0 || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP)) {
+        select_verify_graph(ubatch);
     }
 
     auto * res = get_gf_res_prev();
@@ -3298,7 +3343,7 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+    return gf_res_prev[verify_width != 0 || n_outputs > 0].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers

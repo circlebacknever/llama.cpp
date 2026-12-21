@@ -1342,6 +1342,18 @@ private:
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
+        const auto & spec_params = params_base.speculative;
+        if (spec_params.draft.relax_min_p > 0.0f) {
+            if (!spec_mtp || spec_params.draft.probabilistic || spec_params.has_synth() ||
+                    std::any_of(spec_params.types.begin(), spec_params.types.end(), [](common_speculative_type type) {
+                        return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                    })) {
+                SRV_ERR("%s", "--spec-draft-relax requires greedy draft-mtp alone\n");
+                return false;
+            }
+            SRV_WRN("%s", "--spec-draft-relax changes the target sampling distribution\n");
+        }
+
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
             if (has_spec) {
@@ -5369,7 +5381,8 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+                            false, params_base.speculative.draft.relax_min_p);
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);

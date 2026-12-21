@@ -13,6 +13,32 @@ The `llama-server` application supports several implementations of speculative d
 A much smaller model (called the _draft model_) generates drafts.
 A draft model is the most used approach in speculative decoding.
 
+### Adaptive MTP
+
+With `--spec-type draft-mtp --spec-draft-adaptive`, each sequence starts with a limit of two proposals. The verifier tracks how often it accepts both of the first two proposals. When that rate reaches 55%, the drafter can use the full `--spec-draft-n-max`. It returns to the shorter limit when the rate drops below 55%.
+
+The estimate starts at 50%. Each verification with at least two proposals gives the latest result a weight of 1/16. The shorter limit respects `--spec-draft-n-min` and `--spec-draft-n-max`. The probability threshold can stop a draft earlier. The option leaves the memory reservation for the maximum draft length unchanged.
+
+### Relaxed MTP
+
+The CLI and server can bias text toward the MTP draft with `--spec-draft-relax P`. This changes the output distribution and can reduce accuracy or variety. Leave it off for ordinary verification. Use it only with `--spec-type draft-mtp` and greedy draft selection.
+
+For example, `--spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-relax 0.05` proposes up to two tokens. If the target samples a different token, the verifier prefers the proposal when its probability after target filtering and temperature is at least 5%. Smaller positive thresholds accept more guesses. Zero disables the preference. The separate `--spec-draft-p-min` option limits proposals using the draft model's own confidence.
+
+The preference skips control and end tokens. It also skips greedy target decoding, grammar constraints, active reasoning budget samplers, backend sampling, Mirostat, adaptive-p and token probability requests. The server flag applies to every eligible request.
+
+### Qwen4 MTP
+
+This fork can score a prefix of the vocabulary for a standalone Qwen4 MTP draft. The target still checks the proposed tokens against its full vocabulary.
+
+```sh
+llama-server -m target.gguf -md draft.gguf --spec-type draft-mtp --spec-draft-n-max 5 --spec-draft-p-min 0.4
+```
+
+Set the optional `uint32` field `qwen4exp.mtp_vocab_limit` in the draft GGUF to the number of token IDs to score, starting at ID 0. Keep the full output matrix and the same tokenizer as the target. The draft scores the full vocabulary if the limit is absent, zero or at least as large as the vocabulary. Embedded drafts also score the full vocabulary. The optimization stays off with adapters, weight rotations, output scales or tensor splitting.
+
+The draft can't propose token IDs at or above the limit. Measure acceptance and generation speed on your own prompts, especially for languages with many high token IDs. A different draft can change the reply even with a fixed seed.
+
 ### EAGLE-3 (`draft-eagle3`)
 
 EAGLE-3 uses a small draft model that reads the target model's hidden states to predict the next tokens, so it
@@ -307,6 +333,11 @@ Use exactly one of these options:
 --spec-draft-n-max                      N
                                         number of tokens to draft for speculative decoding (default: 3)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MAX)
+--spec-draft-adaptive                   adjust MTP draft length based on recent acceptance (default: disabled)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_ADAPTIVE)
+--spec-draft-relax                      P
+                                        prefer MTP drafts with target probability >= P, changes output distribution (0 disables, default: 0)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_RELAX)
 --spec-draft-n-min                      N
                                         minimum number of draft tokens to use for speculative decoding (default: 0)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MIN)

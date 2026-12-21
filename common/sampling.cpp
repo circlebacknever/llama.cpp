@@ -695,7 +695,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
-std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, float relax_min_p) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     std::vector<llama_token> result;
@@ -703,9 +703,28 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 
+    // Constrained and stateful samplers must retain their own selection.
+    const auto & params = gsmpl->params;
+    const bool relax = relax_min_p > 0.0f && params.temp > 0.0f && !gsmpl->grmr && !gsmpl->rbudget &&
+                       !params.backend_sampling && !params.mirostat && params.n_probs == 0 &&
+                       std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == params.samplers.end();
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+
+        // Only consider candidates that survived the target filters. Preserve stops and control tokens.
+        if (relax && id != draft[i] && !llama_vocab_is_control(vocab, id) && !llama_vocab_is_eog(vocab, id) &&
+                !llama_vocab_is_control(vocab, draft[i]) && !llama_vocab_is_eog(vocab, draft[i])) {
+            auto & cur = gsmpl->cur_p;
+            for (size_t k = 0; k < cur.size; ++k) {
+                if (cur.data[k].id == draft[i] && cur.data[k].p >= relax_min_p) {
+                    cur.selected = k;
+                    id = draft[i];
+                    break;
+                }
+            }
+        }
 
         common_sampler_accept(gsmpl, id, true);
 

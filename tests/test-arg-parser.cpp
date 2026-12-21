@@ -301,6 +301,43 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
 
+    for (auto example : { LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER }) {
+        common_params adaptive;
+        assert(!adaptive.speculative.draft.adaptive);
+        assert(adaptive.speculative.draft.relax_min_p == 0.0f);
+        for (const char * value : {"-0.1", "1.1", "nan", "inf", "0.05x"}) {
+            common_params invalid;
+            argv = {"binary_name", "--spec-draft-relax", value};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid, example));
+        }
+        argv = {"binary_name", "-m", "model.gguf", "--spec-type", "draft-mtp", "--spec-draft-n-max", "5", "--spec-draft-adaptive"};
+        argv.insert(argv.end(), {"--spec-draft-relax", "0.05"});
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), adaptive, example));
+        auto & draft = adaptive.speculative.draft;
+        assert(draft.adaptive);
+        assert(draft.relax_min_p == 0.05f);
+        common_speculative_mtp_depth depth;
+        assert(depth.limit(draft) == 2);
+        for (int i = 0; i < 12; ++i) {
+            depth.observe(2);
+        }
+        assert(depth.limit(draft) == 5);
+        depth.observe(0);
+        assert(depth.limit(draft) == 5);
+        for (int i = 0; i < 16; ++i) {
+            depth.observe(1);
+        }
+        assert(depth.limit(draft) == 2);
+        draft.n_min = 3;
+        assert(depth.limit(draft) == 3);
+        draft.n_min = 0;
+        draft.n_max = 1;
+        assert(depth.limit(draft) == 1);
+        draft.adaptive = false;
+        draft.n_max = 5;
+        assert(depth.limit(draft) == 5);
+    }
+
     {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};

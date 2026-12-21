@@ -3225,6 +3225,8 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
+    uint32_t mtp_vocab_limit = 0;
+
     class llm_graph_input_kpool;
 
     void load_arch_hparams(llama_model_loader & ml) override;

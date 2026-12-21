@@ -249,6 +249,74 @@ static inline uint ggml_top_k_f2ui(float x) {
     return y;
 }
 
+// Each group selects k columns from one tile. The last pass selects from those winners.
+kernel void kernel_top_k_vocab_f32_i32(
+        constant ggml_metal_kargs_top_k & args,
+        device const float * logits,
+        device uint * dst,
+        uint group [[threadgroup_position_in_grid]],
+        uint groups [[threadgroups_per_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint n_threads = N_TOP_K_THREADS;
+    constexpr uint per_thread = N_TOP_K_ITEMS;
+    constexpr uint tile = N_TOP_K_TILE;
+    constexpr uint n_sg = n_threads/N_SIMDWIDTH;
+    constexpr uint invalid = 0xffffffffu;
+
+    const uint k = args.top_k;
+    const bool merge = groups == 1;
+    const uint count = merge ? ((args.ne00 + tile - 1)/tile)*k : args.ne00;
+    device uint * winners = dst + k;
+
+    uint keys[per_thread];
+    uint ids[per_thread];
+    for (uint i = 0; i < per_thread; ++i) {
+        const uint col = group*tile + i*n_threads + tid;
+        const uint id = col >= count ? invalid : (merge ? winners[col] : col);
+        ids[i] = id;
+        keys[i] = id == invalid ? 0 : ggml_top_k_f2ui(logits[id]);
+    }
+
+    threadgroup uint2 best[n_sg];
+    for (uint rank = 0; rank < k; ++rank) {
+        uint key = 0;
+        uint id = invalid;
+        for (uint i = 0; i < per_thread; ++i) {
+            if (keys[i] > key || (keys[i] == key && ids[i] < id)) {
+                key = keys[i];
+                id = ids[i];
+            }
+        }
+        const uint high = simd_max(key);
+        const uint first = simd_min(key == high ? id : invalid);
+        if (lane == 0) {
+            best[sg] = uint2(high, first);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Every SIMD group finds the same winner. The lowest column wins ties.
+        const uint2 pair = lane < n_sg ? best[lane] : uint2(0, invalid);
+        const uint highest = simd_max(pair.x);
+        const uint winner = simd_min(pair.x == highest ? pair.y : invalid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            if (merge) {
+                dst[rank] = winner;
+            } else {
+                winners[group*k + rank] = winner;
+            }
+        }
+        for (uint i = 0; i < per_thread; ++i) {
+            if (ids[i] == winner) {
+                keys[i] = 0;
+                ids[i] = invalid;
+            }
+        }
+    }
+}
+
 kernel void kernel_top_k_f32_i32(
         constant   ggml_metal_kargs_top_k & args,
         device   const char * src0,

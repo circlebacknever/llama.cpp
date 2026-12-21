@@ -4,6 +4,7 @@
 #include "arg.h"
 #include "log.h"
 
+#include <algorithm>
 #include <clocale>
 #include <cmath>
 #include <cstdlib>
@@ -11,6 +12,36 @@
 #include <optional>
 #include <random>
 #include <unordered_map>
+
+static bool test_relaxed_match(llama_model * model, llama_context * ctx, common_params_sampling sampling) {
+    const auto * vocab = llama_model_get_vocab(model);
+    const int n = llama_vocab_n_tokens(vocab);
+    llama_tokens choices;
+    for (llama_token i = 0; i < n && choices.size() < 2; ++i) {
+        if (!llama_vocab_is_control(vocab, i) && !llama_vocab_is_eog(vocab, i)) {
+            choices.push_back(i);
+        }
+    }
+    if (choices.size() != 2) {
+        return false;
+    }
+
+    // Give two tokens equal probability and replay the same random draw at each threshold.
+    float * logits = llama_get_logits_ith(ctx, -1);
+    const std::vector<float> saved(logits, logits + n);
+    std::fill(logits, logits + n, -INFINITY);
+    logits[choices[0]] = logits[choices[1]] = 0.0f;
+    common_sampler_ptr sampler(common_sampler_init(model, sampling));
+    auto draw = [&](llama_token draft, float threshold) {
+        common_sampler_ptr copy(common_sampler_clone(sampler.get()));
+        return common_sampler_sample_and_accept_n(copy.get(), ctx, {-1, -1}, {draft}, false, threshold).front();
+    };
+    const llama_token sampled = draw(choices[0], 0.0f);
+    const llama_token other = sampled == choices[0] ? choices[1] : choices[0];
+    const bool ok = draw(other, 0.0f) == sampled && draw(other, 0.51f) == sampled && draw(other, 0.5f) == other;
+    std::copy(saved.begin(), saved.end(), logits);
+    return ok;
+}
 
 // Tests that common_sampler_sample_and_accept_n_rejection preserves the target
 // distribution regardless of what the draft distribution Q looks like.
@@ -40,6 +71,11 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     sampling.seed     = 18;
     sampling.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE };
     sampling.temp     = 1.0f;
+
+    if (!test_relaxed_match(model_tgt, ctx_tgt, sampling)) {
+        LOG_ERR("relaxed draft acceptance failed at the probability threshold\n");
+        return 1;
+    }
 
     // Initialize the sampler for the target model.
     common_sampler_ptr smpl(common_sampler_init(model_tgt, sampling));

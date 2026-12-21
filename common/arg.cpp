@@ -4320,6 +4320,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
+        {"--spec-draft-adaptive"},
+        "adjust MTP draft length based on recent acceptance (default: disabled)",
+        [](common_params & params) {
+            params.speculative.draft.adaptive = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE"));
+    add_opt(common_arg(
+        {"--spec-draft-relax"}, "P",
+        "prefer MTP drafts with target probability >= P, changes output distribution (0 disables, default: 0)",
+        [](common_params & params, const std::string & value) {
+            size_t end = 0;
+            const float p = std::stof(value, &end);
+            if (end != value.size() || !std::isfinite(p) || p < 0.0f || p > 1.0f) {
+                throw std::invalid_argument("--spec-draft-relax requires a probability between 0 and 1");
+            }
+            params.speculative.draft.relax_min_p = p;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_RELAX"));
+    add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
         [](common_params & params, int value) {

@@ -19,6 +19,17 @@ kernel void kernel_cpy_t_t(
         return;
     }
 
+    // Matching shapes use the same coordinates even when the strides differ.
+    if (args.ne00 == args.ne0 && args.ne01 == args.ne1 && args.ne02 == args.ne2) {
+        const int32_t i00 = iw0*ntg[0] + tpitg.x;
+        if (i00 < args.ne00) {
+            device const T0 * src = (device const T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
+            device T1 * out = (device T1 *)(dst + i03*args.nb3 + i02*args.nb2 + i01*args.nb1 + i00*args.nb0);
+            *out = (T1) *src;
+        }
+        return;
+    }
+
     const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
 
     const int32_t i3 = n/(args.ne2*args.ne1*args.ne0);

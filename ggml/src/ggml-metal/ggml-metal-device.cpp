@@ -920,6 +920,9 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
     const int64_t nt_smem   = GGML_METAL_MMA_SMEM_MAX/(int64_t) ggml_metal_mul_mv_mma_smem(res.nsg, 1, res.rt, op->src[0]->type == GGML_TYPE_F8_E4M3);
     const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
     res.nt = ggml_metal_halve_to_limit(GGML_METAL_MMA_NT_MAX, std::min(nt_smem, nt_rows));
+    if (type == GGML_TYPE_Q8_0 && ne00 == 2048 && ne01 > GGML_METAL_MMA_MANY_ROWS && res.rt == 1) {
+        res.nt = std::min(res.nt, 2);
+    }
 
     return res;
 }
@@ -1490,9 +1493,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
-                if (ne00 <= N_R0_ID_SHORT_MAX) {
+                if (ne00 <= N_R0_ID_SHORT_MAX || (ne00 == 2048 && ne01 == 512)) {
                     suffix = "_r4";
                     nr0 = N_R0_ID_Q4_K;
+                    if (ne00 == 512 && ne01 % (2*nsg*nr0) == 0) {
+                        split = true;
+                        nr0 *= 2;
+                    }
                 }
             } break;
         case GGML_TYPE_Q5_K:

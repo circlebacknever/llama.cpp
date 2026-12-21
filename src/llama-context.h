@@ -301,6 +301,7 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
+    void select_verify_graph(const llama_ubatch & ubatch);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -492,6 +493,14 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // The active graph and scheduler stay in gf_res_prev[1] and sched.
+    struct verify_graph {
+        llm_graph_result_ptr res;
+        ggml_backend_sched_ptr plan;
+    };
+    std::array<verify_graph, 6> verify_graphs;
+    uint32_t verify_width = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

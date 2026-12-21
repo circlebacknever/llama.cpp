@@ -3,6 +3,8 @@
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstring>
+
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net(
@@ -240,6 +242,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
+        // Metal writes the pending inputs in separate copies after the recurrent step.
+        if (model.arch == LLM_ARCH_QWEN4EXP && inp->rs_in_place && cparams.n_seq_max == 1 && rows->type == GGML_TYPE_F32 &&
+                rows->buffer && std::strncmp(ggml_backend_buffer_name(rows->buffer), "MTL", 3) == 0) {
+            return ggml_view_4d(ctx0, c, c->ne[0], c->ne[1], c->ne[2], n_seqs, c->nb[1], c->nb[2], c->nb[3], kv_head*c->nb[3]);
+        }
         // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
         return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
